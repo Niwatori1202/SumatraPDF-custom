@@ -159,7 +159,7 @@ struct DisplayModel : DocController {
 
     void ScrollXTo(int xOff);
     void ScrollXBy(int dx);
-    void ScrollYTo(int yOff);
+    void ScrollYTo(int yOff, bool repaint = true);
     void ScrollYBy(int dy, bool changePage);
 
     int yOffset();

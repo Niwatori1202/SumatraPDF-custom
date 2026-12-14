@@ -61,6 +61,7 @@ class EngineMupdf : public EngineBase {
     Vec<IPageElement*> GetElements(int pageNo) override;
     IPageElement* GetElementAtPos(int pageNo, PointF pt) override;
     bool HandleLink(IPageDestination*, ILinkHandler*) override;
+    bool GetLinkTarget(IPageDestination*, int* pageNoOut, PointF* ptOut) override;
 
     RenderedBitmap* GetImageForPageElement(IPageElement*) override;
 

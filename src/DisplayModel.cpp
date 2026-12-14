@@ -1470,7 +1470,9 @@ void DisplayModel::ScrollXBy(int dx) {
     }
 }
 
-void DisplayModel::ScrollYTo(int yOff) {
+// if repaint is false, the caller is responsible for repainting the canvas
+// (used by smooth scrolling which paints synchronously on every frame)
+void DisplayModel::ScrollYTo(int yOff, bool repaint) {
     int currPageNo = CurrentPageNo();
     viewPort.y = yOff;
     RecalcVisibleParts();
@@ -1480,7 +1482,9 @@ void DisplayModel::ScrollYTo(int yOff) {
     if (newPageNo != currPageNo) {
         cb->PageNoChanged(this, newPageNo);
     }
-    RepaintDisplay();
+    if (repaint) {
+        RepaintDisplay();
+    }
 }
 
 /* Scroll the doc in y-axis by 'dy'. If 'changePage' is TRUE, automatically

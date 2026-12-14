@@ -1,0 +1,1201 @@
+﻿diff --git a/src/Canvas.cpp b/src/Canvas.cpp
+index f9ebea5..8935a15 100644
+--- a/src/Canvas.cpp
++++ b/src/Canvas.cpp
+@@ -78,15 +78,274 @@ enum class ResizeHandle {
+ // Size of resize handle hit area (in pixels)
+ constexpr int kResizeHandleSize = 8;
+ 
+-// Smooth scrolling factor. This is a value between 0 and 1.
+-// Each step, we scroll the needed delta times this factor.
+-// Therefore, a higher factor makes smooth scrolling faster.
+-static const double gSmoothScrollingFactor = 0.2;
++// Smooth scrolling.
++// The original implementation moved 20% of the remaining distance on every WM_TIMER
++// (which in practice fires every ~15.6 ms, i.e. ~64 fps) and repainted asynchronously.
++// On high refresh rate monitors (120/144/165 Hz) this looks choppy.
++// We now:
++// - pace the animation with display refresh (DwmFlush() on a helper thread)
++// - make the animation time-based: each wheel step starts a segment of
++//   kSmoothScrollDurationMs that eases out quadratically (gentler deceleration
++//   than the old exponential decay). When a new wheel step arrives mid-animation,
++//   the current velocity is carried over (cubic Hermite curve) so motion stays smooth
++// - paint synchronously on every frame
++static const double kSmoothScrollDurationMs = 180.0;
++
++// posted to canvas hwnd by the vsync thread
++constexpr UINT kMsgSmoothScrollTick = WM_APP + 0x5353;
++constexpr int kMaxSmoothScrollHwnds = 32;
++
++static CRITICAL_SECTION gSmoothScrollCs;
++static HWND gSmoothScrollHwnds[kMaxSmoothScrollHwnds];
++static int gSmoothScrollHwndsCount = 0;
++static HANDLE gSmoothScrollEvent = nullptr; // manual reset, set while there are animating windows
++static HANDLE gSmoothScrollThread = nullptr;
++static volatile LONG gSmoothScrollTickPending = 0;
++
++static double SmoothScrollRefreshPeriodMs() {
++    if (DynDwmGetCompositionTimingInfo) {
++        DWM_TIMING_INFO ti{};
++        ti.cbSize = sizeof(ti);
++        if (SUCCEEDED(DynDwmGetCompositionTimingInfo(nullptr, &ti)) && ti.rateRefresh.uiNumerator > 0 &&
++            ti.rateRefresh.uiDenominator > 0) {
++            double hz = (double)ti.rateRefresh.uiNumerator / (double)ti.rateRefresh.uiDenominator;
++            if (hz >= 30.0 && hz <= 1000.0) {
++                return 1000.0 / hz;
++            }
++        }
++    }
++    return 1000.0 / 60.0;
++}
++
++static DWORD WINAPI SmoothScrollThreadProc(void*) {
++    // high resolution timer is available on Windows 10 1803+
++    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,
++                                          TIMER_ALL_ACCESS);
++    if (!timer) {
++        timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
++    }
++    double periodMs = SmoothScrollRefreshPeriodMs();
++    int framesSincePeriodCheck = 0;
++    LARGE_INTEGER pendingSince = TimeGet();
++
++    for (;;) {
++        WaitForSingleObject(gSmoothScrollEvent, INFINITE);
++
++        if (++framesSincePeriodCheck > 240) {
++            // refresh rate might have changed (e.g. window moved to another monitor)
++            periodMs = SmoothScrollRefreshPeriodMs();
++            framesSincePeriodCheck = 0;
++        }
++
++        // wait for the next vsync
++        auto t = TimeGet();
++        HRESULT hr = DynDwmFlush ? DynDwmFlush() : E_FAIL;
++        double elapsedMs = TimeSinceInMs(t);
++        if (FAILED(hr) || elapsedMs < 1.0) {
++            // DwmFlush() can return immediately (e.g. composition not happening)
++            // fall back to sleeping for the refresh period
++            double waitMs = periodMs - elapsedMs;
++            if (waitMs > 0) {
++                if (timer) {
++                    LARGE_INTEGER due;
++                    due.QuadPart = -(LONGLONG)(waitMs * 10000.0); // relative, in 100 ns units
++                    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
++                    WaitForSingleObject(timer, 100);
++                } else {
++                    Sleep((DWORD)waitMs);
++                }
++            }
++        }
++
++        HWND hwnds[kMaxSmoothScrollHwnds];
++        int n = 0;
++        EnterCriticalSection(&gSmoothScrollCs);
++        n = gSmoothScrollHwndsCount;
++        for (int i = 0; i < n; i++) {
++            hwnds[i] = gSmoothScrollHwnds[i];
++        }
++        if (n == 0) {
++            ResetEvent(gSmoothScrollEvent);
++        }
++        LeaveCriticalSection(&gSmoothScrollCs);
++
++        // don't flood the message queue if UI thread can't keep up
++        if (n > 0) {
++            if (InterlockedCompareExchange(&gSmoothScrollTickPending, 1, 0) == 0) {
++                pendingSince = TimeGet();
++                bool posted = false;
++                for (int i = 0; i < n; i++) {
++                    posted |= !!PostMessageW(hwnds[i], kMsgSmoothScrollTick, 0, 0);
++                }
++                if (!posted) {
++                    InterlockedExchange(&gSmoothScrollTickPending, 0);
++                }
++            } else if (TimeSinceInMs(pendingSince) > 500.0) {
++                // safety net: a tick message got lost, don't stall forever
++                InterlockedExchange(&gSmoothScrollTickPending, 0);
++            }
++        }
++    }
++    return 0;
++}
++
++static void SmoothScrollAddHwnd(HWND hwnd) {
++    if (!gSmoothScrollThread) {
++        InitializeCriticalSection(&gSmoothScrollCs);
++        gSmoothScrollEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        gSmoothScrollThread = CreateThread(nullptr, 0, SmoothScrollThreadProc, nullptr, 0, nullptr);
++        if (gSmoothScrollThread) {
++            // we want to wake up as close to vsync as possible
++            SetThreadPriority(gSmoothScrollThread, THREAD_PRIORITY_ABOVE_NORMAL);
++        }
++    }
++    EnterCriticalSection(&gSmoothScrollCs);
++    bool found = false;
++    for (int i = 0; i < gSmoothScrollHwndsCount; i++) {
++        if (gSmoothScrollHwnds[i] == hwnd) {
++            found = true;
++            break;
++        }
++    }
++    if (!found && gSmoothScrollHwndsCount < kMaxSmoothScrollHwnds) {
++        gSmoothScrollHwnds[gSmoothScrollHwndsCount++] = hwnd;
++    }
++    SetEvent(gSmoothScrollEvent);
++    LeaveCriticalSection(&gSmoothScrollCs);
++}
++
++static void SmoothScrollRemoveHwnd(HWND hwnd) {
++    if (!gSmoothScrollThread) {
++        return;
++    }
++    EnterCriticalSection(&gSmoothScrollCs);
++    for (int i = 0; i < gSmoothScrollHwndsCount; i++) {
++        if (gSmoothScrollHwnds[i] == hwnd) {
++            gSmoothScrollHwnds[i] = gSmoothScrollHwnds[gSmoothScrollHwndsCount - 1];
++            gSmoothScrollHwndsCount--;
++            break;
++        }
++    }
++    LeaveCriticalSection(&gSmoothScrollCs);
++}
++
++void StopSmoothScroll(MainWindow* win) {
++    if (!win) {
++        return;
++    }
++    KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
++    win->smoothScrollActive = false;
++    SmoothScrollRemoveHwnd(win->hwndCanvas);
++}
++
++// evaluates current animation segment at elapsedMs: position and velocity (px/ms)
++static void SmoothScrollEval(MainWindow* win, double elapsedMs, double* posOut, double* velOut) {
++    const double D = kSmoothScrollDurationMs;
++    double t = elapsedMs / D;
++    if (t >= 1.0) {
++        *posOut = (double)win->scrollTargetY;
++        *velOut = 0;
++        return;
++    }
++    if (t < 0) {
++        t = 0;
++    }
++    double p0 = win->smoothScrollStartY;
++    double p1 = (double)win->scrollTargetY;
++    double m0 = win->smoothScrollV0 * D;
++    double t2 = t * t;
++    double t3 = t2 * t;
++    // cubic Hermite with end velocity 0
++    double h00 = 2 * t3 - 3 * t2 + 1;
++    double h10 = t3 - 2 * t2 + t;
++    double h01 = -2 * t3 + 3 * t2;
++    *posOut = h00 * p0 + h10 * m0 + h01 * p1;
++    double d00 = 6 * t2 - 6 * t;
++    double d10 = 3 * t2 - 4 * t + 1;
++    double d01 = -6 * t2 + 6 * t;
++    *velOut = (d00 * p0 + d10 * m0 + d01 * p1) / D;
++}
++
++static void StartSmoothScrollTo(MainWindow* win, int targetY) {
++    DisplayModel* dm = win->AsFixed();
++    if (!dm) {
++        return;
++    }
++    double pos;
++    double vel = 0;
++    if (win->smoothScrollActive) {
++        SmoothScrollEval(win, TimeSinceInMs(win->smoothScrollStartTick), &pos, &vel);
++    } else {
++        int y = dm->yOffset();
++        pos = (double)y;
++        win->smoothScrollActive = true;
++        win->smoothScrollLastSetY = y;
++        SmoothScrollAddHwnd(win->hwndCanvas);
++    }
++    const double D = kSmoothScrollDurationMs;
++    double d = (double)targetY - pos;
++    // initial velocity of a quadratic ease-out: p(t) = 1 - (1-t)^2
++    double v0 = 2.0 * d / D;
++    if (vel * d > 0 && fabs(vel) > fabs(v0)) {
++        // keep current speed, but not so fast that we'd overshoot the target
++        double vmax = 3.0 * fabs(d) / D;
++        v0 = (d > 0 ? 1.0 : -1.0) * std::min(fabs(vel), vmax);
++    }
++    win->scrollTargetY = targetY;
++    win->smoothScrollStartY = pos;
++    win->smoothScrollV0 = v0;
++    win->smoothScrollStartTick = TimeGet();
++}
++
++// called on every display refresh while smooth scrolling
++static void OnSmoothScrollTick(MainWindow* win) {
++    InterlockedExchange(&gSmoothScrollTickPending, 0);
++    if (!win->smoothScrollActive) {
++        SmoothScrollRemoveHwnd(win->hwndCanvas);
++        return;
++    }
++    DisplayModel* dm = win->AsFixed();
++    if (!dm) {
++        StopSmoothScroll(win);
++        return;
++    }
++    int curr = dm->yOffset();
++    if (curr != win->smoothScrollLastSetY) {
++        // something else (keyboard, go to page, resize etc.) changed the scroll position
++        // the scroll target is stale, stop animating
++        StopSmoothScroll(win);
++        return;
++    }
++
++    double elapsedMs = TimeSinceInMs(win->smoothScrollStartTick);
++    double pos;
++    double vel;
++    SmoothScrollEval(win, elapsedMs, &pos, &vel);
++    bool done = elapsedMs >= kSmoothScrollDurationMs;
++
++    int newY = (int)floor(pos + 0.5);
++    if (newY != curr) {
++        dm->ScrollYTo(newY, false);
++        win->smoothScrollLastSetY = dm->yOffset();
++        // paint now instead of posting a repaint request, to stay in sync with refresh
++        InvalidateRect(win->hwndCanvas, nullptr, FALSE);
++        UpdateWindow(win->hwndCanvas);
++    }
++    if (done) {
++        StopSmoothScroll(win);
++    }
++}
+ 
+ // these can be global, as the mouse wheel can't affect more than one window at once
+ static int gDeltaPerLine = 0;
+ // set when WM_MOUSEWHEEL has been passed on (to prevent recursion)
+ static bool gWheelMsgRedirect = false;
++// set while mouse wheel scrolls by sending SB_LINEUP / SB_LINEDOWN
++static bool gScrollingByWheel = false;
++// scroll distance of one "line" when using mouse wheel (in 96 dpi pixels)
++// with default 3 lines per wheel notch this is ~100 px per notch, same as web browsers
++// (keyboard arrows still scroll by 16 px)
++constexpr int kWheelLineDy = 33;
+ 
+ void UpdateDeltaPerLine() {
+     ULONG ulScrollLines;
+@@ -162,7 +421,7 @@ static void OnVScroll(MainWindow* win, WPARAM wp) {
+     }
+ 
+     // Original logic for other display modes
+-    int lineHeight = DpiScale(win->hwndCanvas, 16);
++    int lineHeight = DpiScale(win->hwndCanvas, gScrollingByWheel ? kWheelLineDy : 16);
+     bool isFitPage = (kZoomFitPage == ctrl->GetZoomVirtual());
+     if (!IsContinuous(ctrl->GetDisplayMode()) && isFitPage) {
+         lineHeight = 1;
+@@ -208,10 +467,11 @@ static void OnVScroll(MainWindow* win, WPARAM wp) {
+     // If the position has changed or we're dealing with a touchpad scroll event,
+     // scroll the window and update it
+     if (si.nPos != currPos || msg == SB_THUMBTRACK) {
+-        if (gGlobalPrefs->smoothScroll) {
+-            win->scrollTargetY = si.nPos;
+-            SetTimer(win->hwndCanvas, kSmoothScrollTimerID, USER_TIMER_MINIMUM, nullptr);
++        // dragging the scrollbar thumb should follow the mouse directly
++        if (gGlobalPrefs->smoothScroll && msg != SB_THUMBTRACK) {
++            StartSmoothScrollTo(win, si.nPos);
+         } else {
++            StopSmoothScroll(win);
+             win->AsFixed()->ScrollYTo(si.nPos);
+         }
+     }
+@@ -1407,6 +1667,560 @@ static void OnPaintDocument(MainWindow* win) {
+     }
+ }
+ 
++///// link preview /////
++// When hovering over an internal link (e.g. an equation number like "(3.2)" created
++// by hyperref / cleveref), show a popup with the part of the page the link points to.
++// For equations we find the equation number "(3.2)" on the target page and
++// show the display block it belongs to.
++
++constexpr UINT_PTR kLinkPreviewTimerID = 0x5354;
++constexpr UINT kLinkPreviewDelayMs = 250;
++constexpr UINT kLinkPreviewPollMs = 80;
++static const WCHAR* kLinkPreviewClassName = L"SUMATRA_PDF_LINK_PREVIEW";
++
++struct LinkPreviewState {
++    HWND hwndCanvas = nullptr; // canvas for which the preview is pending / shown
++    int srcPageNo = 0;
++    RectF srcRect{};
++    bool shown = false;
++    bool failed = false; // couldn't show preview for this link, don't retry
++    HWND hwnd = nullptr; // popup window
++    RenderedBitmap* bmp = nullptr;
++    Rect crop{}; // part of bmp to show
++    COLORREF bgColor = RGB(255, 255, 255);
++    int pad = 4;
++};
++static LinkPreviewState gLinkPreview;
++
++static LRESULT CALLBACK WndProcLinkPreview(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
++    switch (msg) {
++        case WM_NCHITTEST:
++            return HTTRANSPARENT;
++        case WM_MOUSEACTIVATE:
++            return MA_NOACTIVATE;
++        case WM_ERASEBKGND:
++            return 1;
++        case WM_PAINT: {
++            PAINTSTRUCT ps;
++            HDC hdc = BeginPaint(hwnd, &ps);
++            RECT rc;
++            GetClientRect(hwnd, &rc);
++            HBRUSH br = CreateSolidBrush(gLinkPreview.bgColor);
++            FillRect(hdc, &rc, br);
++            DeleteObject(br);
++            if (gLinkPreview.bmp) {
++                Rect& c = gLinkPreview.crop;
++                HDC memDC = CreateCompatibleDC(hdc);
++                HGDIOBJ prev = SelectObject(memDC, gLinkPreview.bmp->GetBitmap());
++                BitBlt(hdc, gLinkPreview.pad, gLinkPreview.pad, c.dx, c.dy, memDC, c.x, c.y, SRCCOPY);
++                SelectObject(memDC, prev);
++                DeleteDC(memDC);
++            }
++            EndPaint(hwnd, &ps);
++            return 0;
++        }
++    }
++    return DefWindowProcW(hwnd, msg, wp, lp);
++}
++
++static HWND LinkPreviewGetHwnd() {
++    if (gLinkPreview.hwnd) {
++        return gLinkPreview.hwnd;
++    }
++    HINSTANCE hinst = GetModuleHandleW(nullptr);
++    WNDCLASSEXW wc{};
++    wc.cbSize = sizeof(wc);
++    wc.style = CS_DROPSHADOW;
++    wc.lpfnWndProc = WndProcLinkPreview;
++    wc.hInstance = hinst;
++    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
++    wc.lpszClassName = kLinkPreviewClassName;
++    RegisterClassExW(&wc);
++    DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
++    gLinkPreview.hwnd = CreateWindowExW(exStyle, kLinkPreviewClassName, L"", WS_POPUP | WS_BORDER, 0, 0, 1, 1, nullptr,
++                                        nullptr, hinst, nullptr);
++    return gLinkPreview.hwnd;
++}
++
++static void LinkPreviewReset() {
++    if (gLinkPreview.hwndCanvas) {
++        KillTimer(gLinkPreview.hwndCanvas, kLinkPreviewTimerID);
++    }
++    if (gLinkPreview.hwnd && gLinkPreview.shown) {
++        ShowWindow(gLinkPreview.hwnd, SW_HIDE);
++    }
++    delete gLinkPreview.bmp;
++    gLinkPreview.bmp = nullptr;
++    gLinkPreview.shown = false;
++    gLinkPreview.failed = false;
++    gLinkPreview.hwndCanvas = nullptr;
++    gLinkPreview.srcPageNo = 0;
++    gLinkPreview.srcRect = {};
++}
++
++void HideLinkPreview(MainWindow* win) {
++    if (!win || gLinkPreview.hwndCanvas == win->hwndCanvas) {
++        LinkPreviewReset();
++    }
++}
++
++static bool LinkPreviewIsSameLink(HWND hwndCanvas, int pageNo, RectF r) {
++    auto& s = gLinkPreview.srcRect;
++    return gLinkPreview.hwndCanvas == hwndCanvas && gLinkPreview.srcPageNo == pageNo && s.x == r.x && s.y == r.y &&
++           s.dx == r.dx && s.dy == r.dy;
++}
++
++static bool IsEqNumChar(WCHAR c) {
++    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-';
++}
++
++// extracts e.g. "3.2" from link text like "(3.2)", "式 (3.2)", "eq. (3.2)" or "3.2"
++static bool ExtractEqNumber(const WCHAR* s, int len, WCHAR* out, int outCap) {
++    int end = len;
++    while (end > 0 && (s[end - 1] == ')' || s[end - 1] == ' ' || s[end - 1] == 0x3000)) {
++        end--;
++    }
++    int start = end;
++    while (start > 0 && IsEqNumChar(s[start - 1])) {
++        start--;
++    }
++    int n = end - start;
++    if (n <= 0 || n >= outCap) {
++        return false;
++    }
++    bool hasDigit = false;
++    for (int i = start; i < end; i++) {
++        hasDigit |= (s[i] >= '0' && s[i] <= '9');
++    }
++    if (!hasDigit) {
++        return false;
++    }
++    memcpy(out, s + start, n * sizeof(WCHAR));
++    out[n] = 0;
++    return true;
++}
++
++static bool IsCharRectValid(const Rect& r) {
++    return r.dx > 0 && r.dy > 0;
++}
++
++// information about the equation the link points to (if we could identify it)
++struct LinkPreviewEqInfo {
++    bool isEq = false;
++    float anchorTop = 0;  // top of the display (from link target), page coordinates
++    float numCenterY = 0; // vertical center of the equation number
++    float estBottom = 0;  // estimated bottom of the display
++};
++
++// figures out which part of the target page to render
++static bool CalcLinkPreviewRegion(DisplayModel* dm, int srcPageNo, RectF srcRect, int tPage, PointF tpt,
++                                  RectF* regionOut, LinkPreviewEqInfo* eq) {
++    EngineBase* engine = dm->GetEngine();
++    RectF mbox = engine->PageMediabox(tPage);
++    if (mbox.IsEmpty()) {
++        return false;
++    }
++
++    // text of the link, to extract equation number
++    WCHAR linkText[128];
++    int linkTextLen = 0;
++    {
++        int len = 0;
++        Rect* coords = nullptr;
++        const WCHAR* text = dm->textCache->GetTextForPage(srcPageNo, &len, &coords);
++        if (text && coords) {
++            for (int i = 0; i < len && linkTextLen < (int)dimof(linkText) - 1; i++) {
++                Rect& r = coords[i];
++                if (!IsCharRectValid(r)) {
++                    continue;
++                }
++                float cx = r.x + r.dx / 2.f;
++                float cy = r.y + r.dy / 2.f;
++                if (cx >= srcRect.x - 1 && cx <= srcRect.x + srcRect.dx + 1 && cy >= srcRect.y - 1 &&
++                    cy <= srcRect.y + srcRect.dy + 1) {
++                    linkText[linkTextLen++] = text[i];
++                }
++            }
++        }
++        linkText[linkTextLen] = 0;
++    }
++
++    int tLen = 0;
++    Rect* tCoords = nullptr;
++    const WCHAR* tText = dm->textCache->GetTextForPage(tPage, &tLen, &tCoords);
++
++    WCHAR num[64];
++    if (tText && tCoords && ExtractEqNumber(linkText, linkTextLen, num, dimof(num))) {
++        // look for "(num)" on target page, closest one below the link target
++        WCHAR pat[80];
++        int patLen = (int)wcslen(num) + 2;
++        pat[0] = '(';
++        memcpy(pat + 1, num, (patLen - 2) * sizeof(WCHAR));
++        pat[patLen - 1] = ')';
++        pat[patLen] = 0;
++
++        bool found = false;
++        RectF best{};
++        for (int i = 0; i + patLen <= tLen; i++) {
++            if (memcmp(tText + i, pat, patLen * sizeof(WCHAR)) != 0) {
++                continue;
++            }
++            RectF r{};
++            bool first = true;
++            for (int j = i; j < i + patLen; j++) {
++                if (!IsCharRectValid(tCoords[j])) {
++                    continue;
++                }
++                RectF cr = ToRectF(tCoords[j]);
++                r = first ? cr : r.Union(cr);
++                first = false;
++            }
++            if (first) {
++                continue;
++            }
++            // must be below (or at) the target and not too far away
++            float rBottom = r.y + r.dy;
++            if (rBottom < tpt.y - 4.f || r.y - tpt.y > mbox.dy * 0.4f) {
++                continue;
++            }
++            if (!found || r.y < best.y) {
++                best = r;
++                found = true;
++            }
++        }
++        if (found) {
++            eq->isEq = true;
++            eq->anchorTop = std::min(tpt.y, best.y);
++            eq->numCenterY = best.y + best.dy / 2.f;
++            float numBottom = best.y + best.dy;
++            // equation numbers are vertically centered in multi-line displays,
++            // so the display ends about as far below the number as it starts above it
++            eq->estBottom = std::max(numBottom, 2.f * eq->numCenterY - eq->anchorTop);
++        }
++    }
++
++    float top, bottom;
++    if (eq->isEq) {
++        // render generously, the exact extent is determined from rendered pixels
++        top = eq->anchorTop - 14.f;
++        bottom = eq->estBottom + 24.f;
++    } else {
++        // not an equation (or number not found): show a part of the page
++        top = tpt.y - 4.f;
++        bottom = top + mbox.dy * 0.2f;
++    }
++    bottom = std::min(bottom, top + mbox.dy * 0.45f);
++    top = std::max(top, mbox.y);
++    bottom = std::min(bottom, mbox.y + mbox.dy);
++    if (bottom - top < 8.f) {
++        return false;
++    }
++
++    // horizontal extent: text within the vertical range of the display
++    float textTop = eq->isEq ? eq->anchorTop - 2.f : top;
++    float textBottom = eq->isEq ? eq->estBottom + 6.f : bottom;
++    float left = 1e9f;
++    float right = -1e9f;
++    if (tText && tCoords) {
++        for (int i = 0; i < tLen; i++) {
++            Rect& r = tCoords[i];
++            if (!IsCharRectValid(r)) {
++                continue;
++            }
++            float cy = r.y + r.dy / 2.f;
++            if (cy < textTop || cy > textBottom) {
++                continue;
++            }
++            left = std::min(left, (float)r.x);
++            right = std::max(right, (float)(r.x + r.dx));
++        }
++    }
++    if (left > right) {
++        left = mbox.x;
++        right = mbox.x + mbox.dx;
++    } else {
++        left = std::max(left - 12.f, mbox.x);
++        right = std::min(right + 12.f, mbox.x + mbox.dx);
++    }
++    *regionOut = RectF(left, top, right - left, bottom - top);
++    return true;
++}
++
++// finds the part of the rendered bitmap that contains the equation:
++// a display is a group of ink rows separated by small gaps, surrounding text
++// is separated from it by larger (display skip) gaps
++static Rect CalcLinkPreviewCrop(RenderedBitmap* bmp, RectF region, float zoom, const LinkPreviewEqInfo& eq) {
++    Size sz = bmp->GetSize();
++    Rect full(0, 0, sz.dx, sz.dy);
++    if (!eq.isEq || sz.dx <= 0 || sz.dy <= 0) {
++        return full;
++    }
++
++    BITMAPINFO bmi{};
++    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
++    bmi.bmiHeader.biWidth = sz.dx;
++    bmi.bmiHeader.biHeight = -sz.dy; // top-down
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    bmi.bmiHeader.biCompression = BI_RGB;
++    u32* px = AllocArray<u32>((size_t)sz.dx * sz.dy);
++    if (!px) {
++        return full;
++    }
++    HDC hdc = GetDC(nullptr);
++    int got = GetDIBits(hdc, bmp->GetBitmap(), 0, sz.dy, px, &bmi, DIB_RGB_COLORS);
++    ReleaseDC(nullptr, hdc);
++    if (got != sz.dy) {
++        free(px);
++        return full;
++    }
++
++    auto isInk = [](u32 c) {
++        int b = c & 0xff;
++        int g = (c >> 8) & 0xff;
++        int r = (c >> 16) & 0xff;
++        return std::min(r, std::min(g, b)) < 200;
++    };
++
++    Vec<bool> rowInk;
++    for (int y = 0; y < sz.dy; y++) {
++        bool ink = false;
++        u32* row = px + (size_t)y * sz.dx;
++        for (int x = 0; x < sz.dx && !ink; x++) {
++            ink = isInk(row[x]);
++        }
++        rowInk.Append(ink);
++    }
++
++    // group ink rows into blocks separated by gaps of at least minGap pixels
++    int minGap = std::max(2, (int)(4.5f * zoom));
++    struct Block {
++        int s, e;
++    };
++    Vec<Block> blocks;
++    int y = 0;
++    while (y < sz.dy) {
++        if (!rowInk[y]) {
++            y++;
++            continue;
++        }
++        int s = y;
++        int e = y;
++        int gap = 0;
++        while (y < sz.dy) {
++            if (rowInk[y]) {
++                e = y;
++                gap = 0;
++            } else if (++gap >= minGap) {
++                break;
++            }
++            y++;
++        }
++        blocks.Append({s, e});
++    }
++    if (blocks.size() == 0) {
++        free(px);
++        return full;
++    }
++
++    auto toPx = [&](float pageY) { return (int)((pageY - region.y) * zoom); };
++    int numRow = toPx(eq.numCenterY);
++    int anchorRow = toPx(eq.anchorTop - 3.f);
++    int estRow = toPx(eq.estBottom);
++
++    // block containing the equation number (or the closest one)
++    int ni = 0;
++    int bestDist = INT_MAX;
++    for (int i = 0; i < (int)blocks.size(); i++) {
++        auto& b = blocks[i];
++        int dist = numRow < b.s ? b.s - numRow : (numRow > b.e ? numRow - b.e : 0);
++        if (dist < bestDist) {
++            bestDist = dist;
++            ni = i;
++        }
++    }
++    int i0 = ni;
++    int i1 = ni;
++    // rows of a multi-line display above the number (but not text above the display)
++    while (i0 > 0 && blocks[i0 - 1].e >= anchorRow) {
++        i0--;
++    }
++    // rows of a multi-line display below the number
++    while (i1 + 1 < (int)blocks.size() && blocks[i1 + 1].s < estRow) {
++        i1++;
++    }
++
++    int margin = std::max(2, (int)(3.f * zoom));
++    int y0 = std::max(blocks[i0].s - margin, std::max(0, anchorRow - margin));
++    int y1 = std::min(blocks[i1].e + margin, sz.dy - 1);
++    if (y1 <= y0) {
++        free(px);
++        return full;
++    }
++
++    // horizontal extent of ink within the selected rows
++    int x0 = sz.dx;
++    int x1 = -1;
++    for (int yy = y0; yy <= y1; yy++) {
++        u32* row = px + (size_t)yy * sz.dx;
++        for (int x = 0; x < sz.dx; x++) {
++            if (isInk(row[x])) {
++                x0 = std::min(x0, x);
++                x1 = std::max(x1, x);
++            }
++        }
++    }
++    free(px);
++    if (x1 < x0) {
++        return full;
++    }
++    int hmargin = std::max(4, (int)(8.f * zoom));
++    x0 = std::max(0, x0 - hmargin);
++    x1 = std::min(sz.dx - 1, x1 + hmargin);
++    return Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
++}
++
++static bool ShowLinkPreview(MainWindow* win, DisplayModel* dm, IPageElement* el, int srcPageNo) {
++    IPageDestination* dest = el->AsLink();
++    if (!dest) {
++        return false;
++    }
++    EngineBase* engine = dm->GetEngine();
++    int tPage = 0;
++    PointF tpt;
++    if (!engine->GetLinkTarget(dest, &tPage, &tpt) || !dm->ValidPageNo(tPage)) {
++        return false;
++    }
++    RectF region;
++    LinkPreviewEqInfo eq;
++    if (!CalcLinkPreviewRegion(dm, srcPageNo, el->GetRect(), tPage, tpt, &region, &eq)) {
++        return false;
++    }
++
++    HWND hwndCanvas = win->hwndCanvas;
++    // show at the same scale as the document, but not larger than the window allows
++    float zoom = dm->GetZoomReal(tPage);
++    Rect crc = ClientRect(hwndCanvas);
++    float maxDx = std::max(200.f, crc.dx * 0.9f);
++    float maxDy = std::max(100.f, crc.dy * 0.6f);
++    if (region.dx * zoom > maxDx) {
++        zoom = maxDx / region.dx;
++    }
++    if (region.dy * zoom > maxDy) {
++        zoom = maxDy / region.dy;
++    }
++    if (zoom <= 0) {
++        return false;
++    }
++
++    RenderPageArgs args(tPage, zoom, dm->GetRotation(), &region, RenderTarget::View);
++    RenderedBitmap* bmp = engine->RenderPage(args);
++    if (!bmp) {
++        return false;
++    }
++    // must be done before changing colors (relies on white background)
++    Rect crop = dm->GetRotation() == 0 ? CalcLinkPreviewCrop(bmp, region, zoom, eq) : Rect(Point(0, 0), bmp->GetSize());
++
++    COLORREF bgCol = RGB(255, 255, 255);
++    if (gRenderCache && !engine->IsImageCollection()) {
++        UpdateBitmapColors(bmp->GetBitmap(), gRenderCache->textColor, gRenderCache->backgroundColor);
++        bgCol = gRenderCache->backgroundColor;
++    }
++
++    HWND hwnd = LinkPreviewGetHwnd();
++    if (!hwnd) {
++        delete bmp;
++        return false;
++    }
++    delete gLinkPreview.bmp;
++    gLinkPreview.bmp = bmp;
++    gLinkPreview.crop = crop;
++    gLinkPreview.bgColor = bgCol;
++    gLinkPreview.pad = DpiScale(hwndCanvas, 4);
++
++    RECT wr = {0, 0, crop.dx + 2 * gLinkPreview.pad, crop.dy + 2 * gLinkPreview.pad};
++    AdjustWindowRectEx(&wr, WS_POPUP | WS_BORDER, FALSE, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE);
++    int w = wr.right - wr.left;
++    int h = wr.bottom - wr.top;
++
++    // position below the link (or above if there's no space)
++    Rect linkRc = dm->CvtToScreen(srcPageNo, el->GetRect());
++    POINT ptBelow = {linkRc.x + linkRc.dx / 2, linkRc.y + linkRc.dy};
++    POINT ptAbove = {linkRc.x + linkRc.dx / 2, linkRc.y};
++    ClientToScreen(hwndCanvas, &ptBelow);
++    ClientToScreen(hwndCanvas, &ptAbove);
++    MONITORINFO mi{};
++    mi.cbSize = sizeof(mi);
++    GetMonitorInfoW(MonitorFromWindow(hwndCanvas, MONITOR_DEFAULTTONEAREST), &mi);
++    RECT work = mi.rcWork;
++    int gap = DpiScale(hwndCanvas, 6);
++    int x = ptBelow.x - w / 2;
++    int y = ptBelow.y + gap;
++    if (y + h > work.bottom) {
++        y = ptAbove.y - gap - h;
++    }
++    x = std::max((int)work.left, std::min(x, (int)work.right - w));
++    y = std::max((int)work.top, std::min(y, (int)work.bottom - h));
++
++    SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
++    InvalidateRect(hwnd, nullptr, FALSE);
++    gLinkPreview.shown = true;
++    return true;
++}
++
++// called when the mouse is over an internal link
++static void LinkPreviewOnHover(MainWindow* win, IPageElement* el, int pageNo) {
++    RectF r = el->GetRect();
++    if (LinkPreviewIsSameLink(win->hwndCanvas, pageNo, r)) {
++        return;
++    }
++    LinkPreviewReset();
++    gLinkPreview.hwndCanvas = win->hwndCanvas;
++    gLinkPreview.srcPageNo = pageNo;
++    gLinkPreview.srcRect = r;
++    SetTimer(win->hwndCanvas, kLinkPreviewTimerID, kLinkPreviewDelayMs, nullptr);
++}
++
++static bool IsInternalLink(IPageElement* el) {
++    IPageDestination* dest = el->AsLink();
++    return dest && dest->pageNo > 0;
++}
++
++static void LinkPreviewOnTimer(MainWindow* win) {
++    HWND hwndCanvas = win->hwndCanvas;
++    if (gLinkPreview.hwndCanvas != hwndCanvas) {
++        KillTimer(hwndCanvas, kLinkPreviewTimerID);
++        return;
++    }
++    DisplayModel* dm = win->AsFixed();
++    IPageElement* el = nullptr;
++    int pageNo = 0;
++    bool over = false;
++    // only while SumatraPDF is the active app
++    HWND fg = GetForegroundWindow();
++    DWORD fgPid = 0;
++    if (fg) {
++        GetWindowThreadProcessId(fg, &fgPid);
++    }
++    bool isActive = fgPid == GetCurrentProcessId();
++    if (dm && isActive && win->mouseAction == MouseAction::None && IsCursorOverWindow(hwndCanvas)) {
++        Point pt = HwndGetCursorPos(hwndCanvas);
++        el = dm->GetElementAtPos(pt, &pageNo);
++        over = el && IsInternalLink(el) && LinkPreviewIsSameLink(hwndCanvas, pageNo, el->GetRect());
++    }
++    if (!over) {
++        LinkPreviewReset();
++        return;
++    }
++    if (!gLinkPreview.shown && !gLinkPreview.failed) {
++        if (!ShowLinkPreview(win, dm, el, pageNo)) {
++            gLinkPreview.failed = true;
++        }
++    }
++    // keep polling to hide the preview when the mouse leaves the link
++    SetTimer(hwndCanvas, kLinkPreviewTimerID, kLinkPreviewPollMs, nullptr);
++}
++
+ static void SetTextOrArrorCursor(DisplayModel* dm, Point pt) {
+     if (dm->IsOverText(pt)) {
+         SetCursorCached(IDC_IBEAM);
+@@ -1453,6 +2267,13 @@ static LRESULT OnSetCursorMouseNone(MainWindow* win, HWND hwnd) {
+         win->DeleteToolTip();
+         return TRUE;
+     }
++    if (IsInternalLink(pageEl) && dm->ValidPageNo(pageNo)) {
++        // show a preview of the link target instead of a tooltip
++        win->DeleteToolTip();
++        LinkPreviewOnHover(win, pageEl, pageNo);
++        SetCursorCached(IDC_HAND);
++        return TRUE;
++    }
+     char* text = pageEl->GetValue();
+     if (!dm->ValidPageNo(pageNo)) {
+         const char* kind = pageEl->GetKind();
+@@ -1530,7 +2351,7 @@ static void ZoomByMouseWheel(MainWindow* win, WPARAM wp) {
+     win->dragStartPending = false;
+     // Kill the smooth scroll timer when zooming
+     // We don't want to move to the new updated y offset after zooming
+-    KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
++    StopSmoothScroll(win);
+ 
+     short delta = GET_WHEEL_DELTA_WPARAM(wp);
+     Point pt = HwndGetCursorPos(win->hwndCanvas);
+@@ -1580,6 +2401,7 @@ static void ZoomByMouseWheel(MainWindow* win, WPARAM wp) {
+ }
+ 
+ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp) {
++    HideLinkPreview(win);
+     // Scroll the ToC sidebar, if it's visible and the cursor is in it
+     if (win->tocVisible && IsCursorOverWindow(win->tocTreeView->hwnd) && !gWheelMsgRedirect) {
+         // Note: hwndTocTree's window procedure doesn't always handle
+@@ -1743,6 +2565,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
+ 
+     UINT scrollMsg = hScroll ? WM_HSCROLL : WM_VSCROLL;
+     bool didScrollByLine = false;
++    gScrollingByWheel = true;
+     if (win->wheelAccumDelta < 0) {
+         WPARAM scrollWp = hScroll ? SB_LINERIGHT : SB_LINEDOWN;
+         while (win->wheelAccumDelta <= -gDeltaPerLine) {
+@@ -1760,6 +2583,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
+             didScrollByLine = true;
+         }
+     }
++    gScrollingByWheel = false;
+     // in non-continuous mode flip page if necessary
+     if (!vScroll || !isCont) {
+         return 0;
+@@ -2001,6 +2825,7 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
+             return 0;
+ 
+         case WM_LBUTTONDOWN:
++            HideLinkPreview(win);
+             OnMouseLeftButtonDown(win, x, y, wp);
+             return 0;
+ 
+@@ -2013,6 +2838,7 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
+             return 0;
+ 
+         case WM_MBUTTONDOWN:
++            HideLinkPreview(win);
+             SetTimer(hwnd, SMOOTHSCROLL_TIMER_ID, SMOOTHSCROLL_DELAY_IN_MS, nullptr);
+             // TODO: Create window that shows location of initial click for reference
+             OnMouseMiddleButtonDown(win, x, y, wp);
+@@ -2023,6 +2849,7 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
+             return 0;
+ 
+         case WM_RBUTTONDOWN:
++            HideLinkPreview(win);
+             OnMouseRightButtonDown(win, x, y);
+             return 0;
+ 
+@@ -2035,6 +2862,7 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
+             return 0;
+ 
+         case WM_VSCROLL:
++            HideLinkPreview(win);
+             OnVScroll(win, wp);
+             return 0;
+ 
+@@ -2256,28 +3084,13 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
+             break;
+         }
+ 
+-        case kSmoothScrollTimerID:
+-            DisplayModel* dm = win->AsFixed();
+-            // window might have been closed while the timer was running
+-            if (!dm) {
+-                return;
+-            }
+-
+-            int current = dm->yOffset();
+-            int target = win->scrollTargetY;
+-            int delta = target - current;
+-
+-            if (delta == 0) {
+-                KillTimer(hwnd, kSmoothScrollTimerID);
+-            } else {
+-                // logf("Smooth scrolling from %d to %d (delta %d)\n", current, target, delta);
+-
+-                double step = delta * gSmoothScrollingFactor;
++        case kLinkPreviewTimerID:
++            LinkPreviewOnTimer(win);
++            break;
+ 
+-                // Round away from zero
+-                int dy = step < 0 ? (int)floor(step) : (int)ceil(step);
+-                dm->ScrollYTo(current + dy);
+-            }
++        case kSmoothScrollTimerID:
++            // smooth scrolling is now driven by kMsgSmoothScrollTick
++            KillTimer(hwnd, kSmoothScrollTimerID);
+             break;
+     }
+ }
+@@ -2323,6 +3136,14 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+ 
+     MainWindow* win = FindMainWindowByHwnd(hwnd);
+     switch (msg) {
++        case kMsgSmoothScrollTick:
++            if (!win) {
++                InterlockedExchange(&gSmoothScrollTickPending, 0);
++                SmoothScrollRemoveHwnd(hwnd);
++                return 0;
++            }
++            break;
++
+         case WM_DROPFILES:
+             ReportIf(lp != 0 && lp != 1);
+             OnDropFiles(win, (HDROP)wp, !lp);
+@@ -2345,6 +3166,15 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+             OnTimer(win, hwnd, wp);
+             return 0;
+ 
++        case kMsgSmoothScrollTick:
++            if (win->isBeingClosed) {
++                InterlockedExchange(&gSmoothScrollTickPending, 0);
++                StopSmoothScroll(win);
++            } else {
++                OnSmoothScrollTick(win);
++            }
++            return 0;
++
+         case WM_SIZE:
+             if (!IsIconic(win->hwndFrame)) {
+                 win->UpdateCanvasSize();
+diff --git a/src/Canvas.h b/src/Canvas.h
+index d76824a..818dfd6 100644
+--- a/src/Canvas.h
++++ b/src/Canvas.h
+@@ -10,5 +10,11 @@ void CancelDrag(MainWindow*);
+ 
+ extern Kind kNotifAnnotation;
+ 
+-// Timer for mouse wheel smooth scrolling
++// Timer for mouse wheel smooth scrolling (no longer used, kept for compatibility)
+ constexpr UINT_PTR kSmoothScrollTimerID = 6;
++
++// stops vsync-paced smooth scroll animation for this window (if running)
++void StopSmoothScroll(MainWindow*);
++
++// hides the link target preview popup (if shown for this window)
++void HideLinkPreview(MainWindow*);
+diff --git a/src/DisplayModel.cpp b/src/DisplayModel.cpp
+index 21c252a..5e4dc96 100644
+--- a/src/DisplayModel.cpp
++++ b/src/DisplayModel.cpp
+@@ -1470,7 +1470,9 @@ void DisplayModel::ScrollXBy(int dx) {
+     }
+ }
+ 
+-void DisplayModel::ScrollYTo(int yOff) {
++// if repaint is false, the caller is responsible for repainting the canvas
++// (used by smooth scrolling which paints synchronously on every frame)
++void DisplayModel::ScrollYTo(int yOff, bool repaint) {
+     int currPageNo = CurrentPageNo();
+     viewPort.y = yOff;
+     RecalcVisibleParts();
+@@ -1480,7 +1482,9 @@ void DisplayModel::ScrollYTo(int yOff) {
+     if (newPageNo != currPageNo) {
+         cb->PageNoChanged(this, newPageNo);
+     }
+-    RepaintDisplay();
++    if (repaint) {
++        RepaintDisplay();
++    }
+ }
+ 
+ /* Scroll the doc in y-axis by 'dy'. If 'changePage' is TRUE, automatically
+diff --git a/src/DisplayModel.h b/src/DisplayModel.h
+index 4db29ef..b97bd06 100644
+--- a/src/DisplayModel.h
++++ b/src/DisplayModel.h
+@@ -159,7 +159,7 @@ struct DisplayModel : DocController {
+ 
+     void ScrollXTo(int xOff);
+     void ScrollXBy(int dx);
+-    void ScrollYTo(int yOff);
++    void ScrollYTo(int yOff, bool repaint = true);
+     void ScrollYBy(int dy, bool changePage);
+ 
+     int yOffset();
+diff --git a/src/EngineBase.cpp b/src/EngineBase.cpp
+index 58606da..777b4cd 100644
+--- a/src/EngineBase.cpp
++++ b/src/EngineBase.cpp
+@@ -432,3 +432,7 @@ bool EngineBase::HandleLink(IPageDestination*, ILinkHandler*) {
+     // if not implemented in derived classes
+     return false;
+ }
++
++bool EngineBase::GetLinkTarget(IPageDestination*, int*, PointF*) {
++    return false;
++}
+diff --git a/src/EngineBase.h b/src/EngineBase.h
+index f2e6536..6979ce9 100644
+--- a/src/EngineBase.h
++++ b/src/EngineBase.h
+@@ -495,6 +495,9 @@ class EngineBase {
+     // returns false if didn't perform action (temporary until we move
+     // all code there)
+     virtual bool HandleLink(IPageDestination*, ILinkHandler*);
++    // for internal links: resolves the exact target position (page coordinates)
++    // returns false if not supported or not an internal link
++    virtual bool GetLinkTarget(IPageDestination*, int* pageNoOut, PointF* ptOut);
+ 
+     // protected:
+     void SetFilePath(const char* s);
+diff --git a/src/EngineMupdf.cpp b/src/EngineMupdf.cpp
+index 7730155..43c0454 100644
+--- a/src/EngineMupdf.cpp
++++ b/src/EngineMupdf.cpp
+@@ -3168,6 +3168,41 @@ void HandleLinkMupdf(EngineMupdf* e, IPageDestination* dest, ILinkHandler* linkH
+     ctrl->ScrollTo(pageNo + 1, r, zoom);
+ }
+ 
++bool EngineMupdf::GetLinkTarget(IPageDestination* dest, int* pageNoOut, PointF* ptOut) {
++    if (!dest || dest->GetKind() != kindDestinationMupdf) {
++        return false;
++    }
++    PageDestinationMupdf* link = (PageDestinationMupdf*)dest;
++    const char* uri = link->outline ? link->outline->uri : (link->link ? link->link->uri : nullptr);
++    if (!uri || IsExternalLink(uri)) {
++        return false;
++    }
++
++    // same lock order as in HandleLinkMupdf()
++    ScopedCritSec csPages(&pagesAccess);
++    ScopedCritSec cs(ctxAccess);
++
++    int pageNo = -1;
++    fz_link_dest ldest{};
++    auto ctx = Ctx();
++    fz_var(pageNo);
++    fz_try(ctx) {
++        ldest = fz_resolve_link_dest(ctx, _doc, uri);
++        pageNo = fz_page_number_from_location(ctx, _doc, ldest.loc);
++    }
++    fz_catch(ctx) {
++        fz_report_error(ctx);
++        pageNo = -1;
++    }
++    if (pageNo < 0) {
++        return false;
++    }
++    *pageNoOut = pageNo + 1;
++    ptOut->x = isnan(ldest.x) ? 0.f : ldest.x;
++    ptOut->y = isnan(ldest.y) ? 0.f : ldest.y;
++    return true;
++}
++
+ bool EngineMupdf::HandleLink(IPageDestination* dest, ILinkHandler* linkHandler) {
+     Kind k = dest->GetKind();
+     if (k == kindDestinationMupdf) {
+diff --git a/src/EngineMupdf.h b/src/EngineMupdf.h
+index 2970040..eb3d275 100644
+--- a/src/EngineMupdf.h
++++ b/src/EngineMupdf.h
+@@ -61,6 +61,7 @@ class EngineMupdf : public EngineBase {
+     Vec<IPageElement*> GetElements(int pageNo) override;
+     IPageElement* GetElementAtPos(int pageNo, PointF pt) override;
+     bool HandleLink(IPageDestination*, ILinkHandler*) override;
++    bool GetLinkTarget(IPageDestination*, int* pageNoOut, PointF* ptOut) override;
+ 
+     RenderedBitmap* GetImageForPageElement(IPageElement*) override;
+ 
+diff --git a/src/MainWindow.cpp b/src/MainWindow.cpp
+index ac85223..1acedaa 100644
+--- a/src/MainWindow.cpp
++++ b/src/MainWindow.cpp
+@@ -108,7 +108,8 @@ void CreateMovePatternLazy(MainWindow* win) {
+ }
+ 
+ MainWindow::~MainWindow() {
+-    KillTimer(hwndCanvas, kSmoothScrollTimerID);
++    StopSmoothScroll(this);
++    HideLinkPreview(this);
+     FinishStressTest(this);
+ 
+     ReportIf(TabCount() > 0);
+diff --git a/src/MainWindow.h b/src/MainWindow.h
+index 311e517..b5f5290 100644
+--- a/src/MainWindow.h
++++ b/src/MainWindow.h
+@@ -213,8 +213,13 @@ struct MainWindow {
+     DocControllerCallback* cbHandler = nullptr;
+ 
+     // The target y offset for smooth scrolling.
+-    // We use a timer to gradually scroll there.
++    // We animate towards it on every display refresh (vsync).
+     int scrollTargetY = 0;
++    bool smoothScrollActive = false;
++    double smoothScrollStartY = 0;    // position at the start of current animation segment
++    double smoothScrollV0 = 0;        // velocity (px/ms) at the start of current animation segment
++    int smoothScrollLastSetY = 0;     // last y offset we set (to detect scrolling by others)
++    LARGE_INTEGER smoothScrollStartTick{};
+ 
+     /* when doing a forward search, the result location is highlighted with
+      * rectangular marks in the document. These variables indicate the position of the markers
+diff --git a/src/utils/WinDynCalls.h b/src/utils/WinDynCalls.h
+index fd9d233..81829ed 100755
+--- a/src/utils/WinDynCalls.h
++++ b/src/utils/WinDynCalls.h
+@@ -109,7 +109,9 @@ UXTHEME_API_LIST(API_DECLARATION2)
+     V(DwmExtendFrameIntoClientArea) \
+     V(DwmDefWindowProc)             \
+     V(DwmGetWindowAttribute)        \
+-    V(DwmSetWindowAttribute)
++    V(DwmSetWindowAttribute)        \
++    V(DwmFlush)                     \
++    V(DwmGetCompositionTimingInfo)
+ 
+ DWMAPI_API_LIST(API_DECLARATION2)
+ 

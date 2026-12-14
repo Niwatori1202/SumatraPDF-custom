@@ -213,8 +213,13 @@ struct MainWindow {
     DocControllerCallback* cbHandler = nullptr;
 
     // The target y offset for smooth scrolling.
-    // We use a timer to gradually scroll there.
+    // We animate towards it on every display refresh (vsync).
     int scrollTargetY = 0;
+    bool smoothScrollActive = false;
+    double smoothScrollStartY = 0;    // position at the start of current animation segment
+    double smoothScrollV0 = 0;        // velocity (px/ms) at the start of current animation segment
+    int smoothScrollLastSetY = 0;     // last y offset we set (to detect scrolling by others)
+    LARGE_INTEGER smoothScrollStartTick{};
 
     /* when doing a forward search, the result location is highlighted with
      * rectangular marks in the document. These variables indicate the position of the markers

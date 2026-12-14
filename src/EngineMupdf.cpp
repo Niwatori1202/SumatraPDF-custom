@@ -3168,6 +3168,41 @@ void HandleLinkMupdf(EngineMupdf* e, IPageDestination* dest, ILinkHandler* linkH
     ctrl->ScrollTo(pageNo + 1, r, zoom);
 }
 
+bool EngineMupdf::GetLinkTarget(IPageDestination* dest, int* pageNoOut, PointF* ptOut) {
+    if (!dest || dest->GetKind() != kindDestinationMupdf) {
+        return false;
+    }
+    PageDestinationMupdf* link = (PageDestinationMupdf*)dest;
+    const char* uri = link->outline ? link->outline->uri : (link->link ? link->link->uri : nullptr);
+    if (!uri || IsExternalLink(uri)) {
+        return false;
+    }
+
+    // same lock order as in HandleLinkMupdf()
+    ScopedCritSec csPages(&pagesAccess);
+    ScopedCritSec cs(ctxAccess);
+
+    int pageNo = -1;
+    fz_link_dest ldest{};
+    auto ctx = Ctx();
+    fz_var(pageNo);
+    fz_try(ctx) {
+        ldest = fz_resolve_link_dest(ctx, _doc, uri);
+        pageNo = fz_page_number_from_location(ctx, _doc, ldest.loc);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        pageNo = -1;
+    }
+    if (pageNo < 0) {
+        return false;
+    }
+    *pageNoOut = pageNo + 1;
+    ptOut->x = isnan(ldest.x) ? 0.f : ldest.x;
+    ptOut->y = isnan(ldest.y) ? 0.f : ldest.y;
+    return true;
+}
+
 bool EngineMupdf::HandleLink(IPageDestination* dest, ILinkHandler* linkHandler) {
     Kind k = dest->GetKind();
     if (k == kindDestinationMupdf) {

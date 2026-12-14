@@ -108,7 +108,8 @@ void CreateMovePatternLazy(MainWindow* win) {
 }
 
 MainWindow::~MainWindow() {
-    KillTimer(hwndCanvas, kSmoothScrollTimerID);
+    StopSmoothScroll(this);
+    HideLinkPreview(this);
     FinishStressTest(this);
 
     ReportIf(TabCount() > 0);

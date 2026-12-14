@@ -432,3 +432,7 @@ bool EngineBase::HandleLink(IPageDestination*, ILinkHandler*) {
     // if not implemented in derived classes
     return false;
 }
+
+bool EngineBase::GetLinkTarget(IPageDestination*, int*, PointF*) {
+    return false;
+}

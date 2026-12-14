@@ -109,7 +109,9 @@ UXTHEME_API_LIST(API_DECLARATION2)
     V(DwmExtendFrameIntoClientArea) \
     V(DwmDefWindowProc)             \
     V(DwmGetWindowAttribute)        \
-    V(DwmSetWindowAttribute)
+    V(DwmSetWindowAttribute)        \
+    V(DwmFlush)                     \
+    V(DwmGetCompositionTimingInfo)
 
 DWMAPI_API_LIST(API_DECLARATION2)
 

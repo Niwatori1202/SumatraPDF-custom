@@ -10,5 +10,11 @@ void CancelDrag(MainWindow*);
 
 extern Kind kNotifAnnotation;
 
-// Timer for mouse wheel smooth scrolling
+// Timer for mouse wheel smooth scrolling (no longer used, kept for compatibility)
 constexpr UINT_PTR kSmoothScrollTimerID = 6;
+
+// stops vsync-paced smooth scroll animation for this window (if running)
+void StopSmoothScroll(MainWindow*);
+
+// hides the link target preview popup (if shown for this window)
+void HideLinkPreview(MainWindow*);

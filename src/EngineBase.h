@@ -495,6 +495,9 @@ class EngineBase {
     // returns false if didn't perform action (temporary until we move
     // all code there)
     virtual bool HandleLink(IPageDestination*, ILinkHandler*);
+    // for internal links: resolves the exact target position (page coordinates)
+    // returns false if not supported or not an internal link
+    virtual bool GetLinkTarget(IPageDestination*, int* pageNoOut, PointF* ptOut);
 
     // protected:
     void SetFilePath(const char* s);
