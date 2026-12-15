@@ -1,6 +1,6 @@
 # SumatraPDF custom build (based on 3.6.1)
 
-[日本語](CUSTOM-README.md) | English
+[日本語](README.ja.md) | English
 
 This is the official SumatraPDF 3.6.1 source (tag `3.6.1rel`) with the changes below.
 The full diff is in `custom-changes.patch`; you can also see it with `git diff` or in the second commit of this repository.
@@ -35,4 +35,4 @@ The first build takes about 10 minutes.
 Keep a copy of the original exe (for example `SumatraPDF-3.6.1-original.exe`) and rename it back to `SumatraPDF.exe`.
 
 ## License
-SumatraPDF is licensed under GPLv3, and so are these changes.
+SumatraPDF is licensed under (A)GPLv3, with some code under BSD (see [README.upstream.md](README.upstream.md), the original README). These changes are under the same license.

@@ -1,9 +1,10 @@
 # SumatraPDF 改造版（3.6.1 ベース）
 
-日本語 | [English](CUSTOM-README.en.md)
+日本語 | [English](README.md)
 
 公式の SumatraPDF 3.6.1（タグ `3.6.1rel`）に、次の改造を加えたソースです。
 変更点の一覧は `custom-changes.patch`（`git diff` でも確認できます）にあります。
+ビルド済みの 64bit 版 exe は [Releases](https://github.com/Niwatori1202/SumatraPDF-custom/releases) からダウンロードできます。
 
 ## 改造内容
 1. **滑らかなスクロール**（`src/Canvas.cpp`）
@@ -32,3 +33,6 @@ $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 
 ## 元に戻すには
 `%LOCALAPPDATA%\SumatraPDF\SumatraPDF-3.6.1-original.exe` を `SumatraPDF.exe` にリネームする。
+
+## ライセンス
+SumatraPDF は (A)GPLv3（一部は BSD）です（元の README は [README.upstream.md](README.upstream.md)）。この改造も同じライセンスです。
