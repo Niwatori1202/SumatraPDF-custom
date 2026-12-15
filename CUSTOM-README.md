@@ -1,5 +1,7 @@
 # SumatraPDF 改造版（3.6.1 ベース）
 
+日本語 | [English](CUSTOM-README.en.md)
+
 公式の SumatraPDF 3.6.1（タグ `3.6.1rel`）に、次の改造を加えたソースです。
 変更点の一覧は `custom-changes.patch`（`git diff` でも確認できます）にあります。
 
